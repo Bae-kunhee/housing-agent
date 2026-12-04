@@ -17,6 +17,7 @@ Notice = {
 import os
 import re
 from datetime import datetime
+from urllib.parse import unquote
 
 import requests
 from bs4 import BeautifulSoup
@@ -171,10 +172,12 @@ APPLYHOME_KINDS = {
 
 
 def fetch_applyhome():
-    key = os.environ.get("DATA_GO_KR_KEY")
+    key = _clean_key(os.environ.get("DATA_GO_KR_KEY"))
     if not key:
         print("  청약홈: DATA_GO_KR_KEY 없음 → 건너뜀")
         return []
+    # 키 값은 남기지 않고 모양만 로그에 남긴다 (401 원인 찾기용)
+    print(f"  청약홈 키: 길이 {len(key)}")
     since = datetime.now().strftime("%Y-%m-01")
     out = []
     for op, kind in APPLYHOME_KINDS.items():
@@ -202,6 +205,14 @@ def fetch_applyhome():
                 "url": row.get("PBLANC_URL") or "https://www.applyhome.co.kr",
             })
     return out
+
+
+def _clean_key(raw):
+    """Secret 붙여넣기 실수 보정: 앞뒤 공백·줄바꿈·따옴표 제거, Encoding 키(%2B 등)는 Decoding 키로."""
+    if not raw:
+        return None
+    key = raw.strip().strip("'\"").strip()
+    return unquote(key) if "%" in key else key
 
 
 def _type_from_title(title):
