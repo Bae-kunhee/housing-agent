@@ -1,0 +1,163 @@
+"""매일 아침 실행: 공고 수집 → 점수 → docs/index.html 대시보드 생성.
+
+    python agent.py
+"""
+import html
+import json
+from collections import Counter
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+from score import CHECK_DETAIL, annotate
+from sources import SOURCES, lh_youth_units
+
+ROOT = Path(__file__).parent
+SEEN_FILE = ROOT / "data" / "seen.json"  # {공고 id: 처음 본 날짜} — '새 공고' 표시용
+OUT_FILE = ROOT / "docs" / "index.html"
+
+
+def collect():
+    notices, errors = [], []
+    for name, fetch in SOURCES.items():
+        try:
+            got = fetch()
+            print(f"{name}: {len(got)}건")
+            notices += got
+        except Exception as e:  # 한 곳이 막혀도 나머지는 보여 준다
+            print(f"{name}: 실패 {e!r}")
+            errors.append(f"{name} 수집 실패: {type(e).__name__}")
+    return notices, errors
+
+
+def mark_new(notices, today):
+    seen = json.loads(SEEN_FILE.read_text(encoding="utf-8")) if SEEN_FILE.exists() else {}
+    for n in notices:
+        n["first_seen"] = seen.setdefault(n["id"], today)
+        n["new"] = n["first_seen"] == today
+    cutoff = (date.fromisoformat(today) - timedelta(days=120)).isoformat()
+    seen = {k: v for k, v in seen.items() if v >= cutoff}
+    SEEN_FILE.parent.mkdir(exist_ok=True)
+    SEEN_FILE.write_text(json.dumps(seen, ensure_ascii=False, indent=0), encoding="utf-8")
+
+
+def rank(notices, today):
+    """임대는 점수순, 분양은 점수 없이 마감순. 둘 다 마감 지난 공고는 뺀다."""
+    rental, sale, dropped = [], [], Counter()
+    for n in notices:
+        if n["deadline"] and n["deadline"] < today:
+            continue
+        if any(w in n["title"] for w in CHECK_DETAIL):  # 제목만으론 대상이 불확실 → 상세 확인
+            n["youth_units"] = lh_youth_units(n)
+        why = annotate(n, today)
+        if why:
+            dropped[why] += 1
+            continue
+        (sale if n["track"] == "분양" else rental).append(n)
+    rental.sort(key=lambda n: (-n["score"], n["deadline"] or "9999"))
+    sale.sort(key=lambda n: n["deadline"] or "9999")
+    return rental, sale, dropped
+
+
+def dday(deadline, today):
+    if not deadline:
+        return ""
+    d = (date.fromisoformat(deadline) - date.fromisoformat(today)).days
+    return "오늘 마감" if d == 0 else f"D-{d}"
+
+
+def card(n, today):
+    e = html.escape
+    scored = "score" in n
+    tier = "sale" if not scored else "top" if n["score"] >= 5 else "mid" if n["score"] >= 1 else "low"
+    return f"""
+<article class="card {tier}" data-src="{e(n['source'])}" data-new="{int(n['new'])}" data-score="{n['score'] if scored else ''}">
+  <div class="tags">{" ".join(f'<span class="ht">{e(t)}</span>' for t in n["tags"])}
+    {f'<span class="gj">내 가점 {n["gajeom"][0]}/84</span>' if "gajeom" in n else ''}</div>
+  <div class="row">{f'<span class="score" title="관련도">{n["score"]:+d}</span>' if scored else ''}
+    <span class="tag">{e(n['source'])}</span><span class="tag">{e(n['type'] or '')}</span>
+    {'<span class="new">NEW</span>' if n['new'] else ''}
+    <span class="dday">{dday(n['deadline'], today)}</span></div>
+  <a href="{e(n['url'])}" target="_blank" rel="noopener">{e(n['title'])}</a>
+  <div class="meta">📍 {e(n.get('address') or n['region'] or '-')} · 게시 {n['posted'] or '-'}
+    {f"· 마감 {n['deadline']}" if n['deadline'] else ''}{f" · {e(n['status'])}" if n['status'] else ''}</div>
+  {"".join(f'<div class="warn">⚠ {e(w)}</div>' for w in n["warnings"])}
+  {f'<div class="why">관련도: {e(" / ".join(n["reasons"]) or "해당 규칙 없음")}</div>' if scored else ''}
+</article>"""
+
+
+def render(rental, sale, dropped, errors, today):
+    e = html.escape
+    ranked = rental + sale
+    cards = [card(n, today) for n in rental]
+    sale_cards = [card(n, today) for n in sale]
+    sources = sorted({n["source"] for n in ranked})
+    src_btns = "".join(f'<label><input type="checkbox" class="src" value="{e(s)}" checked> {e(s)}</label>'
+                       for s in sources)
+    err_html = "".join(f'<p class="err">⚠️ {e(x)}</p>' for x in errors)
+    n_new = sum(n["new"] for n in ranked)
+    page = f"""<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>청약·임대 공고 {today}</title>
+<style>
+ body{{font-family:system-ui,-apple-system,"Malgun Gothic",sans-serif;margin:0;background:#f6f7f9;color:#1d2433}}
+ main{{max-width:760px;margin:auto;padding:16px}}
+ h1{{font-size:1.3rem;margin:8px 0 4px}} .sub{{color:#5b6475;font-size:.9rem;margin:0 0 12px}}
+ .filters{{display:flex;flex-wrap:wrap;gap:10px;font-size:.9rem;margin-bottom:12px}}
+ .card{{background:#fff;border-radius:10px;padding:12px 14px;margin-bottom:10px;border-left:5px solid #c8ced8}}
+ .card.top{{border-left-color:#1f8a5b}} .card.mid{{border-left-color:#d79b1d}} .card.low{{opacity:.6}} .card.sale{{border-left-color:#8a94a6}}
+ details{{margin-top:20px}} summary{{cursor:pointer;font-weight:600}} .note{{font-size:.85rem;color:#5b6475}}
+ .row{{display:flex;gap:6px;align-items:center;font-size:.8rem;margin-bottom:4px}}
+ .score{{font-weight:700;font-size:.95rem;min-width:2.2em}}
+ .tag{{background:#eef1f5;border-radius:4px;padding:1px 6px}}
+ .new{{background:#d93a3a;color:#fff;border-radius:4px;padding:1px 6px;font-weight:700}}
+ .dday{{margin-left:auto;font-weight:600;color:#b23b3b}}
+ a{{color:#1d2433;font-weight:600;text-decoration:none}} a:hover{{text-decoration:underline}}
+ .meta{{font-size:.85rem;color:#5b6475;margin-top:4px}} .why{{font-size:.78rem;color:#7a8396;margin-top:4px}}
+ .tags{{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:6px;font-size:.8rem}}
+ .ht{{color:#2457c5;font-weight:600}} .gj{{margin-left:auto;background:#2457c5;color:#fff;border-radius:4px;padding:1px 7px;font-weight:700}}
+ .warn{{font-size:.8rem;color:#9a5b00;margin-top:4px}}
+ .err{{background:#fff4e5;padding:8px;border-radius:6px;font-size:.9rem}}
+</style></head><body><main>
+<h1>오늘의 청약·임대 공고</h1>
+<p class="sub">{today} 아침 수집 · 임대 {len(rental)}건 · 분양 {len(sale)}건 · 새 공고 {n_new}건 ·
+ 제외 {sum(dropped.values())}건({e(", ".join(f"{k} {v}" for k, v in dropped.most_common()))}) ·
+ #가점제·#추첨제는 공급 유형으로 추정한 선정 방식 · 숫자는 정렬용 관련도</p>
+{err_html}
+<div class="filters">{src_btns}
+ <label><input type="checkbox" id="onlyNew"> 새 공고만</label>
+ <label><input type="checkbox" id="hideLow" checked> 0점 이하 숨기기</label></div>
+<section id="list">{''.join(cards) or '<p>임대 공고가 없습니다.</p>'}</section>
+<details><summary>분양 공고 {len(sale)}건 (점수 제외 · 마감순)</summary>
+<p class="note">분양은 당첨·계약 시 분양권이 주택 소유로 잡혀 임대 자격과 예비자 지위를 잃을 수 있고,
+ 계약 안 해도 당첨 기록·통장 소진이 남는다. 그래서 순위에 섞지 않는다.</p>
+{''.join(sale_cards) or '<p>분양 공고가 없습니다.</p>'}</details>
+</main>
+<script>
+function apply(){{
+  const srcs=[...document.querySelectorAll('.src:checked')].map(x=>x.value);
+  const onlyNew=document.getElementById('onlyNew').checked, hideLow=document.getElementById('hideLow').checked;
+  document.querySelectorAll('.card').forEach(c=>{{
+    c.hidden=!srcs.includes(c.dataset.src)||(onlyNew&&c.dataset.new!=='1')||(hideLow&&c.dataset.score!==''&&+c.dataset.score<=0);
+  }});
+}}
+document.querySelectorAll('input').forEach(i=>i.addEventListener('change',apply)); apply();
+</script></body></html>"""
+    OUT_FILE.parent.mkdir(exist_ok=True)
+    OUT_FILE.write_text(page, encoding="utf-8")
+
+
+def main():
+    today = datetime.now(timezone(timedelta(hours=9))).date().isoformat()  # GitHub Actions는 UTC라 KST로 고정
+    notices, errors = collect()
+    mark_new(notices, today)
+    rental, sale, dropped = rank(notices, today)
+    render(rental, sale, dropped, errors, today)
+    print("제외:", dict(dropped))
+    print(f"→ {OUT_FILE} (임대 {len(rental)}건, 분양 {len(sale)}건)")
+    if not notices:
+        raise SystemExit("모든 출처에서 수집 실패")
+
+
+if __name__ == "__main__":
+    main()

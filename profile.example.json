@@ -1,0 +1,12 @@
+{
+  "birth": "2000-01-01",
+  "married": false,
+  "account_opened": "2010-01-01",
+  "account_payments": 0,
+  "account_amount": 0,
+  "residence": "거주 시 이름",
+  "same_household_as_parents": true,
+  "parents_houses": 0,
+  "dependents": 0,
+  "kosaf_decile": 0
+}
