@@ -24,8 +24,11 @@ def collect():
             print(f"{name}: {len(got)}건")
             notices += got
         except Exception as e:  # 한 곳이 막혀도 나머지는 보여 준다
-            print(f"{name}: 실패 {e!r}")
-            errors.append(f"{name} 수집 실패: {type(e).__name__}")
+            # 요청 URL에 API 키가 들어가므로 예외 메시지 대신 종류와 상태 코드만 남긴다
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            msg = f"{name} 수집 실패: {type(e).__name__}" + (f" {status}" if status else "")
+            print(msg)
+            errors.append(msg)
     return notices, errors
 
 
