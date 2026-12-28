@@ -15,10 +15,11 @@ Notice = {
     "track": "임대" | "분양"  — 분양은 당첨·계약 시 무주택 자격이 사라져 임대와 따로 본다,
 }
 """
+import json
 import os
 import re
 from datetime import datetime, timedelta, timezone
-from urllib.parse import unquote
+from urllib.parse import unquote, urljoin
 
 import requests
 from bs4 import BeautifulSoup
@@ -238,6 +239,48 @@ def fetch_applyhome():
                 "url": row.get("PBLANC_URL") or "https://www.applyhome.co.kr",
             })
     return out
+
+
+# --- 공고문 PDF -----------------------------------------------------------------
+PDF_MAX_BYTES = 30_000_000
+
+
+def notice_pdfs(notice):
+    """공고문 PDF(와 SH의 주택목록 PDF)를 bytes 로. 청약홈은 API가 마감일을 주므로 읽지 않는다."""
+    if notice["source"] not in ("LH", "SH", "청년안심주택"):
+        return []
+    html = _get(notice["url"]).text
+    if notice["source"] == "SH":
+        m = re.search(r"initParam\.downList\s*=\s*(\[.*?\])\s*;", html, re.S)
+        files = [(f["oriFileNm"], f"/main/com/file/innoFD.do?brdId={f['brdId']}&seq={f['seq']}"
+                                  f"&fileTp={f['fileTp']}&fileSeq={f['fileSeq']}")
+                 for f in (json.loads(m.group(1)) if m else [])]
+    else:
+        soup = BeautifulSoup(html, "html.parser")
+        files = []
+        for a in soup.select("a[href]"):
+            lh = re.search(r"fileDownLoad\('(\d+)'\)", a["href"])
+            if lh:
+                files.append((a.get_text(strip=True), f"/lhapply/lhFile.do?fileid={lh.group(1)}"))
+            elif a["href"].startswith("/coHouse/cmmn/file/fileDown.do"):
+                files.append((a.get_text(strip=True), a["href"]))
+    files = [f for f in files if f[0].lower().endswith(".pdf")]
+    # 공고문 하나 + 금액이 따로 실린 주택목록
+    main = next((f for f in files if "공고" in f[0] and "목록" not in f[0]), files[0] if files else None)
+    wanted = ([main] if main else []) + [f for f in files if "목록" in f[0] and f != main][:1]
+    return [_pdf(urljoin(notice["url"], path)) for _, path in wanted]
+
+
+def _pdf(url):
+    with _get(url, stream=True) as r:
+        data = b""
+        for chunk in r.iter_content(1 << 16):
+            data += chunk
+            if len(data) > PDF_MAX_BYTES:
+                raise ValueError("PDF가 너무 큼")
+    if not data.startswith(b"%PDF"):
+        raise ValueError("PDF가 아님")
+    return data
 
 
 def _clean_key(raw):

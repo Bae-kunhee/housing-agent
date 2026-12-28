@@ -9,10 +9,12 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from score import CHECK_DETAIL, annotate
-from sources import KST, SOURCES, lh_youth_units
+from sources import KST, SOURCES, lh_youth_units, notice_pdfs
+from terms import VERSION, parse_terms, rent_view
 
 ROOT = Path(__file__).parent
 SEEN_FILE = ROOT / "data" / "seen.json"  # {공고 id: 처음 본 날짜} — '새 공고' 표시용
+TERMS_FILE = ROOT / "data" / "terms.json"  # {공고 id: 공고문 PDF에서 읽은 접수 기간·금액}
 OUT_FILE = ROOT / "docs" / "index.html"
 APPLY_GRACE_DAYS = 7  # 신청일만 알고 마감일은 모르는 공고를 신청일 뒤 며칠까지 보여 줄지
 
@@ -61,6 +63,38 @@ def mark_new(notices, today):
     SEEN_FILE.write_text(json.dumps(seen, ensure_ascii=False, indent=0), encoding="utf-8")
 
 
+def add_terms(rental, today):
+    """공고문 PDF에서 접수 기간·금액을 읽어 붙인다. 정정공고를 반영하려고 하루에 한 번 다시 읽는다."""
+    cache = json.loads(TERMS_FILE.read_text(encoding="utf-8")) if TERMS_FILE.exists() else {}
+    kept, failed = {}, 0
+    for n in rental:
+        t = cache.get(n["id"])
+        if not t or t["read"] != today or t["version"] != VERSION:
+            try:
+                t = read_terms(n, today)
+            except Exception as e:  # 깨진 PDF 하나 때문에 전체가 멈추면 안 된다. 예전에 읽은 값이 있으면 쓴다
+                failed += 1
+                print(f"  공고문 읽기 실패 {n['id']}: {type(e).__name__}")
+        if not t:
+            continue
+        kept[n["id"]] = t
+        n["rent"] = t["rent"]
+        # 사이트가 준 날짜가 우선. 청년안심주택은 사이트의 신청일과 시작일이 같을 때만 믿는다
+        if t["end"] and not n["deadline"] and n.get("apply_date") in (None, t["start"]):
+            n["apply_date"], n["deadline"], n["end_time"] = t["start"], t["end"], t["end_time"]
+    TERMS_FILE.write_text(json.dumps(kept, ensure_ascii=False, indent=0), encoding="utf-8")
+    print(f"공고문: {len(rental)}건 중 금액 {sum(bool(n.get('rent')) for n in rental)}건, "
+          f"마감일 {sum(bool(n['deadline']) for n in rental)}건, 실패 {failed}건")
+
+
+def read_terms(n, today):
+    parsed = [parse_terms(data, n["posted"] or today) for data in notice_pdfs(n)]
+    main = parsed[0] if parsed else {}
+    return {"read": today, "version": VERSION, "start": main.get("apply_start"), "end": main.get("apply_end"),
+            "end_time": main.get("apply_end_time"),
+            "rent": rent_view([r for p in parsed for r in p["rents"]])}
+
+
 def rank(notices, today):
     """임대는 점수순, 분양은 점수 없이 마감순. 둘 다 마감 지난 공고는 뺀다."""
     rental, sale, dropped = [], [], []  # dropped: [(사유, 공고)]
@@ -74,6 +108,9 @@ def rank(notices, today):
             dropped.append((why, n))
             continue
         (sale if n["track"] == "분양" else rental).append(n)
+    add_terms(rental, today)
+    dropped += [("접수 마감(공고문 기준)", n) for n in rental if is_closed(n, today)]
+    rental = [n for n in rental if not is_closed(n, today)]
     rental.sort(key=lambda n: (-n["score"], _date_order(n, today)))
     sale.sort(key=lambda n: _date_order(n, today))
     return rental, sale, dropped
@@ -84,10 +121,28 @@ def dday(n, today):
     label, day = ("마감", n["deadline"]) if n["deadline"] else ("신청일", n.get("apply_date"))
     if not day:
         return "마감일은 공고문 확인"
+    if n["deadline"] and (n.get("apply_date") or "") > today:
+        label, day = "접수 시작", n["apply_date"]
     d = (date.fromisoformat(day) - date.fromisoformat(today)).days
     if d < 0:
         return "신청일 지남 · 접수 중인지 확인"
     return f"오늘 {label}" if d == 0 else f"{label} D-{d}"
+
+
+def period(n):
+    if not n["deadline"]:
+        return f"신청일 {n['apply_date']}" if n.get("apply_date") else ""
+    end = f"{n['deadline']} {n.get('end_time') or ''}".strip()
+    return f"접수 {n['apply_date']} ~ {end}" if n.get("apply_date") else f"마감 {end}"
+
+
+def rent_html(n):
+    e, rent = html.escape, n.get("rent")
+    if not rent:
+        return '<div class="rent none">금액을 자동으로 읽지 못함 · 공고문 확인</div>'
+    rows = "".join(f"<tr><td>{e(label)}</td><td>{e(money)}</td></tr>" for label, money in rent["rows"])
+    return f"""<details class="rent"><summary>{e(rent["summary"])} <span>({rent["count"]}종)</span></summary>
+<table>{rows}</table></details>"""
 
 
 def card(n, today):
@@ -104,7 +159,8 @@ def card(n, today):
     <span class="dday">{dday(n, today)}</span></div>
   <a href="{e(n['url'])}" target="_blank" rel="noopener">{e(n['title'])}</a>
   <div class="meta">📍 {e(n.get('address') or n['region'] or '-')} · 게시 {n['posted'] or '-'}
-    {f"· 마감 {n['deadline']}" if n['deadline'] else f"· 신청일 {n['apply_date']}" if n.get('apply_date') else ''}{f" · {e(n['status'])}" if n['status'] else ''}</div>
+    {f"· {period(n)}" if period(n) else ''}{f" · {e(n['status'])}" if n['status'] else ''}</div>
+  {rent_html(n) if n["track"] == "임대" else ''}
   {"".join(f'<div class="warn">⚠ {e(w)}</div>' for w in n["warnings"])}
   {f'<div class="why">관련도: {e(" / ".join(n["reasons"]) or "해당 규칙 없음")}</div>' if scored else ''}
 </article>"""
@@ -147,11 +203,15 @@ def render(rental, sale, dropped, errors, now):
  .tags{{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:6px;font-size:.8rem}}
  .ht{{color:#2457c5;font-weight:600}} .gj{{margin-left:auto;background:#2457c5;color:#fff;border-radius:4px;padding:1px 7px;font-weight:700}}
  .warn{{font-size:.8rem;color:#9a5b00;margin-top:4px}}
+ .rent{{margin:6px 0 0;font-size:.88rem}} .rent summary{{color:#1f6b48}} .rent summary span{{font-weight:400;color:#5b6475}}
+ .rent.none{{color:#7a8396}} .rent table{{width:100%;border-collapse:collapse;font-size:.82rem;margin-top:6px}}
+ .rent td{{border-top:1px solid #eef1f5;padding:4px 6px 4px 0;vertical-align:top}} .rent td+td{{text-align:right}}
  .err{{background:#fff4e5;padding:8px;border-radius:6px;font-size:.9rem}}
 </style></head><body><main>
 <h1>오늘의 청약·임대 공고</h1>
 <p class="sub">{now:%Y-%m-%d %H:%M} 갱신 · 임대 {len(rental)}건 · 분양 {len(sale)}건 · 새 공고 {n_new}건 ·
  제외 {len(dropped)}건({e(", ".join(f"{k} {v}" for k, v in counts.most_common()))}) ·
+ 금액·접수 기간은 공고문 PDF에서 자동으로 읽은 값이라 신청 전 원문 확인 ·
  #가점제·#추첨제는 공급 유형으로 추정한 선정 방식 · 숫자는 정렬용 관련도</p>
 {err_html}
 <div class="filters">{src_btns}
@@ -162,7 +222,7 @@ def render(rental, sale, dropped, errors, now):
 <p class="note">분양은 당첨·계약 시 분양권이 주택 소유로 잡혀 임대 자격과 예비자 지위를 잃을 수 있고,
  계약 안 해도 당첨 기록·통장 소진이 남는다. 그래서 순위에 섞지 않는다.</p>
 {''.join(sale_cards) or '<p>분양 공고가 없습니다.</p>'}</details>
-<details><summary>제목으로 제외한 글 {drop_items.count("<li>")}건 (잘못 빠진 공고가 있는지 확인용)</summary>
+<details><summary>제외한 글 {drop_items.count("<li>")}건 (잘못 빠진 공고가 있는지 확인용)</summary>
 <ul class="note">{drop_items}</ul></details>
 </main>
 <script>

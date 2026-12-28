@@ -16,6 +16,7 @@ permissions:
 jobs:
   run:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
         with: { ref: main }  # 기다리는 동안 올라온 봇 커밋까지 받는다
