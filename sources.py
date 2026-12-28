@@ -23,9 +23,15 @@ from urllib.parse import unquote, urljoin
 
 import requests
 from bs4 import BeautifulSoup
+from requests.adapters import HTTPAdapter
+from urllib3.util import Retry
 
 UA = {"User-Agent": "Mozilla/5.0 (housing-notice-agent)"}
-TIMEOUT = 30
+TIMEOUT = (10, 30)  # (연결, 응답)
+# 해외에 있는 GitHub 서버에서는 연결이 가끔 끊긴다 → 간격을 늘려 가며 다시 시도하고 연결을 재사용한다
+SESSION = requests.Session()
+SESSION.mount("https://", HTTPAdapter(max_retries=Retry(
+    total=3, backoff_factor=2, status_forcelist=(429, 500, 502, 503, 504), raise_on_status=False)))
 KST = timezone(timedelta(hours=9))  # GitHub Actions 서버는 UTC
 
 
@@ -34,7 +40,7 @@ def _days_ago(days):
 
 
 def _get(url, **kw):
-    r = requests.get(url, headers=UA, timeout=TIMEOUT, **kw)
+    r = SESSION.get(url, headers=UA, timeout=TIMEOUT, **kw)
     r.raise_for_status()
     return r
 

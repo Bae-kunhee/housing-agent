@@ -4,6 +4,7 @@
 """
 import html
 import json
+import time
 from collections import Counter
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -16,6 +17,7 @@ ROOT = Path(__file__).parent
 SEEN_FILE = ROOT / "data" / "seen.json"  # {공고 id: 처음 본 날짜} — '새 공고' 표시용
 TERMS_FILE = ROOT / "data" / "terms.json"  # {공고 id: 공고문 PDF에서 읽은 접수 기간·금액}
 OUT_FILE = ROOT / "docs" / "index.html"
+PDF_BUDGET = 600  # 초. 공고문 읽기가 길어져도 대시보드는 제때 만든다. 남은 것은 다음 실행이 이어서 읽는다
 APPLY_GRACE_DAYS = 7  # 신청일만 알고 마감일은 모르는 공고를 신청일 뒤 며칠까지 보여 줄지
 
 
@@ -66,14 +68,16 @@ def mark_new(notices, today):
 def add_terms(rental, today):
     """공고문 PDF에서 접수 기간·금액을 읽어 붙인다. 정정공고를 반영하려고 하루에 한 번 다시 읽는다."""
     cache = json.loads(TERMS_FILE.read_text(encoding="utf-8")) if TERMS_FILE.exists() else {}
-    kept, failed = {}, 0
+    kept, failed, began = {}, Counter(), time.monotonic()
     for n in rental:
         t = cache.get(n["id"])
         if not t or t["read"] != today or t["version"] != VERSION:
             try:
+                if time.monotonic() - began > PDF_BUDGET:
+                    raise TimeoutError
                 t = read_terms(n, today)
             except Exception as e:  # 깨진 PDF 하나 때문에 전체가 멈추면 안 된다. 예전에 읽은 값이 있으면 쓴다
-                failed += 1
+                failed[f"{n['source']} {type(e).__name__}"] += 1
                 print(f"  공고문 읽기 실패 {n['id']}: {type(e).__name__}")
         if not t:
             continue
@@ -84,7 +88,8 @@ def add_terms(rental, today):
             n["apply_date"], n["deadline"], n["end_time"] = t["start"], t["end"], t["end_time"]
     TERMS_FILE.write_text(json.dumps(kept, ensure_ascii=False, indent=0), encoding="utf-8")
     print(f"공고문: {len(rental)}건 중 금액 {sum(bool(n.get('rent')) for n in rental)}건, "
-          f"마감일 {sum(bool(n['deadline']) for n in rental)}건, 실패 {failed}건")
+          f"마감일 {sum(bool(n['deadline']) for n in rental)}건, 실패 {sum(failed.values())}건")
+    return [f"공고문 {k}건을 읽지 못함 ({why}) · 다음 갱신 때 다시 시도" for why, k in failed.items()]
 
 
 def read_terms(n, today):
@@ -95,7 +100,7 @@ def read_terms(n, today):
             "rent": rent_view([r for p in parsed for r in p["rents"]])}
 
 
-def rank(notices, today):
+def rank(notices, today, errors):
     """임대는 점수순, 분양은 점수 없이 마감순. 둘 다 마감 지난 공고는 뺀다."""
     rental, sale, dropped = [], [], []  # dropped: [(사유, 공고)]
     for n in notices:
@@ -108,7 +113,7 @@ def rank(notices, today):
             dropped.append((why, n))
             continue
         (sale if n["track"] == "분양" else rental).append(n)
-    add_terms(rental, today)
+    errors += add_terms(rental, today)
     dropped += [("접수 마감(공고문 기준)", n) for n in rental if is_closed(n, today)]
     rental = [n for n in rental if not is_closed(n, today)]
     rental.sort(key=lambda n: (-n["score"], _date_order(n, today)))
@@ -244,7 +249,7 @@ def main():
     today = now.date().isoformat()
     notices, errors = collect()
     mark_new(notices, today)
-    rental, sale, dropped = rank(notices, today)
+    rental, sale, dropped = rank(notices, today, errors)
     render(rental, sale, dropped, errors, now)
     print("제외:", dict(Counter(why for why, _ in dropped)))
     print(f"→ {OUT_FILE} (임대 {len(rental)}건, 분양 {len(sale)}건)")
