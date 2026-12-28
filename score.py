@@ -82,6 +82,8 @@ METHOD_RULES = [
 
 
 def method_tags(n):
+    if n.get("public_sale"):  # 공공분양 일반공급: 납입 인정금액·횟수 순 + 일부 추첨. 민영 가점은 안 쓴다
+        return ["#순차제", "#추첨제"]
     text = f"{n['type'] or ''} {n['title']} {n['source']}"
     for words, tags in METHOD_RULES:
         if any(w in text for w in words):
@@ -122,11 +124,21 @@ def region_tags(n, tier, p=PROFILE):
 # --- 대상이 내가 아닌 공고: 대시보드에서 뺀다 ---------------------------------------
 # (제외 사유, 제목·유형에 들어가는 키워드). 청년·대학생 1인 무주택자 기준.
 NOT_FOR_ME = [
-    ("신혼부부·다자녀", ("신혼", "다자녀", "한부모")),
+    ("신혼부부·다자녀", ("신혼", "다자녀", "한부모", "미리내집", "장기전세주택2")),
     ("고령자", ("고령자", "공공실버", "실버", "노인")),
     ("수급자·취약계층", ("영구임대", "주거취약", "지원주택", "장애인", "국가유공자", "보훈")),
-    ("주택 아님(운영자·상가·채용)", ("어린이집", "운영예정자", "운영자 모집", "상가", "채용", "임시사용승인")),
+    ("주택 아님(운영자·상가·채용)", ("어린이집", "운영예정자", "운영자 모집", "상가", "채용", "일자리")),
 ]
+
+
+# 입주자를 모집하는 글이 아닌 것. SH 게시판에는 결과·안내·용역 글이 섞여 올라온다.
+NOT_RECRUITING = ("발표", "결과", "경쟁률", "입주안내", "계약안내", "당첨자", "철거민")
+
+
+def is_recruiting(n):
+    if any(w in n["title"] for w in NOT_RECRUITING):
+        return False
+    return n["source"] != "SH" or "모집" in n["title"] or "공급" in n["title"]
 
 
 # 제목에 이 키워드가 있어도 한 공고 안에 청년 물량이 섞일 수 있다 → 상세 페이지로 확인(agent.py).
@@ -157,7 +169,9 @@ def warnings(n):
     out = []
     if "행복주택" in n["title"]:
         out.append("대학생 계층은 부모 소득 합산, 청년 계층은 본인 소득 — 계층 선택 전 소득 기준 확인")
-    if "#가점제" in method_tags(n):
+    if n.get("public_sale"):
+        out.append("공공분양 일반공급은 통장 납입 인정금액·횟수 순이 중심 (민영 가점과 무관)")
+    if n.get("public_sale") or "#가점제" in method_tags(n):
         out.append("무주택세대구성원 요건: 같은 세대 전원이 무주택이어야 함")
     return out
 
@@ -172,7 +186,6 @@ RULES = [
     ("행복주택", _has("행복주택"), 2),
     ("청년안심주택", lambda n: n["source"] == "청년안심주택", 1),
     ("자격 해당 낮음(국민임대: 무주택세대·소득 70%)", _has("국민임대"), -4),
-    ("공고가 아닌 안내문(결과·입주안내·계약)", _has("결과", "입주안내", "계약안내", "당첨자"), -5),
 ]
 
 
@@ -194,12 +207,15 @@ def annotate(n, today):
     tier = region_tier(n)
     if tier is None:
         return "수도권 밖"
+    if not is_recruiting(n):
+        return "모집공고 아님"
     why = not_for_me(n)
     if why:
         return f"대상 아님: {why}"
     n["tags"] = method_tags(n) + region_tags(n, tier) + detail_tags(n)
     n["warnings"] = warnings(n)
-    if "#가점제" in n["tags"] and PROFILE:
+    # 84점 가점은 민영 APT 분양에만 쓴다. 국민임대·장기전세는 배점표가 따로 있다
+    if "#가점제" in n["tags"] and n["track"] == "분양" and PROFILE:
         n["gajeom"] = my_gajeom(today=today)
     if n["track"] != "분양":
         n["score"], n["reasons"] = score(n, tier)

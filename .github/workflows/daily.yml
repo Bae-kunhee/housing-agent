@@ -1,8 +1,16 @@
 name: daily-notices
 on:
   schedule:
-    - cron: "0 22 * * *"   # 매일 07:00 KST (UTC 22:00)
+    # GitHub 예약 실행은 몇 시간씩 늦는다(2026-12: 2~18시간). 아침 전에 끝나도록 새벽에 세 번 건다.
+    - cron: "17 17 * * *"  # 02:17 KST
+    - cron: "47 18 * * *"  # 03:47 KST
+    - cron: "17 20 * * *"  # 05:17 KST
   workflow_dispatch:        # Actions 탭에서 수동 실행
+  push:                     # 코드를 고치면 바로 다시 만든다 (봇 커밋은 워크플로를 깨우지 않는다)
+    branches: [main]
+    paths: ["*.py", ".github/workflows/daily.yml"]
+concurrency:
+  group: daily-notices      # 겹쳐 돌면 차례로
 permissions:
   contents: write
 jobs:
@@ -10,6 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with: { ref: main }  # 기다리는 동안 올라온 봇 커밋까지 받는다
       - uses: actions/setup-python@v6
         with: { python-version: "3.12" }
       - run: pip install -r requirements.txt
@@ -22,5 +31,5 @@ jobs:
           git config user.name "notice-bot"
           git config user.email "notice-bot@users.noreply.github.com"
           git add docs data
-          git diff --cached --quiet || git commit -m "공고 갱신 $(date -u +%F)"
+          git diff --cached --quiet || git commit -m "공고 갱신 $(TZ=Asia/Seoul date '+%F %H:%M')"
           git push

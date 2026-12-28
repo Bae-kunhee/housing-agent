@@ -8,7 +8,8 @@ Notice = {
     "region": 지역 (시/도 또는 단지명에서 알 수 있는 만큼),
     "address": 공급 위치 주소 (청약홈만. 시 단위 판별에 씀),
     "posted": 게시일 YYYY-MM-DD,
-    "deadline": 마감/접수일 YYYY-MM-DD 또는 None,
+    "deadline": 접수 마감일 YYYY-MM-DD 또는 None(출처가 알려 주지 않음),
+    "apply_date": 청약신청일 (청년안심주택만). 접수 마감일이 아니다 — 마감은 공고문 PDF에만 있다,
     "status": 상태 문구 또는 None,
     "url": 공고 상세 페이지,
     "track": "임대" | "분양"  — 분양은 당첨·계약 시 무주택 자격이 사라져 임대와 따로 본다,
@@ -16,7 +17,7 @@ Notice = {
 """
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from urllib.parse import unquote
 
 import requests
@@ -24,6 +25,11 @@ from bs4 import BeautifulSoup
 
 UA = {"User-Agent": "Mozilla/5.0 (housing-notice-agent)"}
 TIMEOUT = 30
+KST = timezone(timedelta(hours=9))  # GitHub Actions 서버는 UTC
+
+
+def _days_ago(days):
+    return (datetime.now(KST) - timedelta(days=days)).date().isoformat()
 
 
 def _get(url, **kw):
@@ -104,9 +110,24 @@ def lh_youth_units(notice):
 SH_BASE = "https://www.i-sh.co.kr/main/lay2/program/S1T294C297/www/brd/m_247/"
 
 
+SH_DAYS = 21        # 목록에 마감일이 없어 게시 후 이 기간까지만 보여 준다
+SH_MAX_PAGES = 15
+
+
 def fetch_sh():
-    html = _get(SH_BASE + "list.do").text
-    soup = BeautifulSoup(html, "html.parser")
+    """한 쪽에 10건뿐이고 채용·결과 글이 많아, 최근 SH_DAYS 일치가 나올 때까지 넘긴다."""
+    since, found = _days_ago(SH_DAYS), {}
+    for page in range(1, SH_MAX_PAGES + 1):
+        rows = _sh_page(page)
+        found.update((n["id"], n) for n in rows if (n["posted"] or since) >= since)
+        # 글 번호순이라 게시일이 조금 섞여 있다 → 한 쪽이 전부 오래됐을 때만 멈춘다
+        if all(n["posted"] and n["posted"] < since for n in rows):
+            break
+    return list(found.values())
+
+
+def _sh_page(page):
+    soup = BeautifulSoup(_get(SH_BASE + "list.do", params={"page": page}).text, "html.parser")
     out = []
     for tr in soup.select("table tbody tr"):
         a = tr.select_one("a[onclick*=getDetailView]")
@@ -137,7 +158,7 @@ SOCO_LIST = "https://soco.seoul.go.kr/youth/pgm/home/yohome/bbsListJson.json"
 SOCO_VIEW = "https://soco.seoul.go.kr/youth/bbs/BMSR00015/view.do"
 
 
-def fetch_soco(pages=2):
+def fetch_soco(pages=3):
     out = []
     for page in range(1, pages + 1):
         r = requests.post(SOCO_LIST, headers=UA, timeout=TIMEOUT,
@@ -152,7 +173,8 @@ def fetch_soco(pages=2):
                 "type": {"1": "공공임대", "2": "민간임대"}.get(row.get("optn2"), "청년안심주택"),
                 "region": "서울",
                 "posted": _date(row.get("optn1")),
-                "deadline": _date(row.get("optn4")),
+                "deadline": None,
+                "apply_date": _date(row.get("optn4")),  # 사이트 표의 "청약신청일"
                 "status": {"1": "최초모집", "2": "추가모집"}.get(row.get("optn5")),
                 "track": "임대",
                 "url": f"{SOCO_VIEW}?boardId={row['boardId']}&menuNo=400008",
@@ -171,6 +193,19 @@ APPLYHOME_KINDS = {
 }
 
 
+def _applyhome_rows(op, key, since, per_page=100):
+    page = 1
+    while True:
+        data = _get(APPLYHOME + op, params={
+            "serviceKey": key, "page": page, "perPage": per_page,
+            "cond[RCRIT_PBLANC_DE::GTE]": since,
+        }).json().get("data", [])
+        yield from data
+        if len(data) < per_page:
+            return
+        page += 1
+
+
 def fetch_applyhome():
     key = _clean_key(os.environ.get("DATA_GO_KR_KEY"))
     if not key:
@@ -178,14 +213,10 @@ def fetch_applyhome():
         return []
     # 키 값은 남기지 않고 모양만 로그에 남긴다 (401 원인 찾기용)
     print(f"  청약홈 키: 길이 {len(key)}")
-    since = datetime.now().strftime("%Y-%m-01")
+    since = _days_ago(45)  # 공고 후 접수까지 한 달 넘게 걸리는 단지도 있다
     out = []
     for op, kind in APPLYHOME_KINDS.items():
-        data = _get(APPLYHOME + op, params={
-            "serviceKey": key, "page": 1, "perPage": 100,
-            "cond[RCRIT_PBLANC_DE::GTE]": since,
-        }).json().get("data", [])
-        for row in data:
+        for row in _applyhome_rows(op, key, since):
             title = row.get("HOUSE_NM", "")
             # 오피스텔·도시형 묶음 안에도 민간임대가 섞여 있어 세부 구분명으로 가른다
             detail = f"{row.get('HOUSE_DTL_SECD_NM') or ''} {title}"
@@ -202,6 +233,8 @@ def fetch_applyhome():
                 "deadline": _date(row.get("RCEPT_ENDDE") or row.get("SUBSCRPT_RCEPT_ENDDE")),
                 "status": None,
                 "track": "임대" if is_rent else "분양",
+                # HOUSE_DTL_SECD_NM: 민영 / 국민(=공공)
+                "public_sale": "공공분양" in title or "국민" in (row.get("HOUSE_DTL_SECD_NM") or ""),
                 "url": row.get("PBLANC_URL") or "https://www.applyhome.co.kr",
             })
     return out

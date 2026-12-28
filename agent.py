@@ -5,15 +5,16 @@
 import html
 import json
 from collections import Counter
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from score import CHECK_DETAIL, annotate
-from sources import SOURCES, lh_youth_units
+from sources import KST, SOURCES, lh_youth_units
 
 ROOT = Path(__file__).parent
 SEEN_FILE = ROOT / "data" / "seen.json"  # {공고 id: 처음 본 날짜} — '새 공고' 표시용
 OUT_FILE = ROOT / "docs" / "index.html"
+APPLY_GRACE_DAYS = 7  # 신청일만 알고 마감일은 모르는 공고를 신청일 뒤 며칠까지 보여 줄지
 
 
 def collect():
@@ -32,12 +33,29 @@ def collect():
     return notices, errors
 
 
+def _shift(day, days):
+    return (date.fromisoformat(day) + timedelta(days=days)).isoformat()
+
+
+def is_closed(n, today):
+    if n["deadline"]:
+        return n["deadline"] < today
+    return bool(n.get("apply_date")) and _shift(n["apply_date"], APPLY_GRACE_DAYS) < today
+
+
+def _date_order(n, today):
+    """마감·신청일이 가까운 순. 신청일이 이미 지난 공고와 날짜를 모르는 공고는 뒤로."""
+    day = n["deadline"] or n.get("apply_date")
+    return (day is None or day < today, day or "")
+
+
 def mark_new(notices, today):
     seen = json.loads(SEEN_FILE.read_text(encoding="utf-8")) if SEEN_FILE.exists() else {}
     for n in notices:
         n["first_seen"] = seen.setdefault(n["id"], today)
-        n["new"] = n["first_seen"] == today
-    cutoff = (date.fromisoformat(today) - timedelta(days=120)).isoformat()
+        # 저녁에 갱신돼도 다음 날 아침에 NEW 로 보이도록 어제 것까지 포함
+        n["new"] = n["first_seen"] >= _shift(today, -1)
+    cutoff = _shift(today, -120)
     seen = {k: v for k, v in seen.items() if v >= cutoff}
     SEEN_FILE.parent.mkdir(exist_ok=True)
     SEEN_FILE.write_text(json.dumps(seen, ensure_ascii=False, indent=0), encoding="utf-8")
@@ -45,27 +63,31 @@ def mark_new(notices, today):
 
 def rank(notices, today):
     """임대는 점수순, 분양은 점수 없이 마감순. 둘 다 마감 지난 공고는 뺀다."""
-    rental, sale, dropped = [], [], Counter()
+    rental, sale, dropped = [], [], []  # dropped: [(사유, 공고)]
     for n in notices:
-        if n["deadline"] and n["deadline"] < today:
+        if is_closed(n, today):
             continue
         if any(w in n["title"] for w in CHECK_DETAIL):  # 제목만으론 대상이 불확실 → 상세 확인
             n["youth_units"] = lh_youth_units(n)
         why = annotate(n, today)
         if why:
-            dropped[why] += 1
+            dropped.append((why, n))
             continue
         (sale if n["track"] == "분양" else rental).append(n)
-    rental.sort(key=lambda n: (-n["score"], n["deadline"] or "9999"))
-    sale.sort(key=lambda n: n["deadline"] or "9999")
+    rental.sort(key=lambda n: (-n["score"], _date_order(n, today)))
+    sale.sort(key=lambda n: _date_order(n, today))
     return rental, sale, dropped
 
 
-def dday(deadline, today):
-    if not deadline:
-        return ""
-    d = (date.fromisoformat(deadline) - date.fromisoformat(today)).days
-    return "오늘 마감" if d == 0 else f"D-{d}"
+def dday(n, today):
+    """마감일을 알면 '마감 D-3', 신청일만 알면 '신청일 D-3'."""
+    label, day = ("마감", n["deadline"]) if n["deadline"] else ("신청일", n.get("apply_date"))
+    if not day:
+        return "마감일은 공고문 확인"
+    d = (date.fromisoformat(day) - date.fromisoformat(today)).days
+    if d < 0:
+        return "신청일 지남 · 접수 중인지 확인"
+    return f"오늘 {label}" if d == 0 else f"{label} D-{d}"
 
 
 def card(n, today):
@@ -79,17 +101,22 @@ def card(n, today):
   <div class="row">{f'<span class="score" title="관련도">{n["score"]:+d}</span>' if scored else ''}
     <span class="tag">{e(n['source'])}</span><span class="tag">{e(n['type'] or '')}</span>
     {'<span class="new">NEW</span>' if n['new'] else ''}
-    <span class="dday">{dday(n['deadline'], today)}</span></div>
+    <span class="dday">{dday(n, today)}</span></div>
   <a href="{e(n['url'])}" target="_blank" rel="noopener">{e(n['title'])}</a>
   <div class="meta">📍 {e(n.get('address') or n['region'] or '-')} · 게시 {n['posted'] or '-'}
-    {f"· 마감 {n['deadline']}" if n['deadline'] else ''}{f" · {e(n['status'])}" if n['status'] else ''}</div>
+    {f"· 마감 {n['deadline']}" if n['deadline'] else f"· 신청일 {n['apply_date']}" if n.get('apply_date') else ''}{f" · {e(n['status'])}" if n['status'] else ''}</div>
   {"".join(f'<div class="warn">⚠ {e(w)}</div>' for w in n["warnings"])}
   {f'<div class="why">관련도: {e(" / ".join(n["reasons"]) or "해당 규칙 없음")}</div>' if scored else ''}
 </article>"""
 
 
-def render(rental, sale, dropped, errors, today):
+def render(rental, sale, dropped, errors, now):
     e = html.escape
+    today = now.date().isoformat()
+    counts = Counter(why for why, _ in dropped)
+    # 제목만 보고 뺀 공고는 잘못 뺐는지 확인할 수 있게 목록으로 남긴다 (수도권 밖은 건수만)
+    drop_items = "".join(f'<li>{e(why)} — <a href="{e(n["url"])}" target="_blank" rel="noopener">{e(n["title"])}</a></li>'
+                         for why, n in sorted(dropped, key=lambda d: d[0]) if why != "수도권 밖")
     ranked = rental + sale
     cards = [card(n, today) for n in rental]
     sale_cards = [card(n, today) for n in sale]
@@ -123,8 +150,8 @@ def render(rental, sale, dropped, errors, today):
  .err{{background:#fff4e5;padding:8px;border-radius:6px;font-size:.9rem}}
 </style></head><body><main>
 <h1>오늘의 청약·임대 공고</h1>
-<p class="sub">{today} 아침 수집 · 임대 {len(rental)}건 · 분양 {len(sale)}건 · 새 공고 {n_new}건 ·
- 제외 {sum(dropped.values())}건({e(", ".join(f"{k} {v}" for k, v in dropped.most_common()))}) ·
+<p class="sub">{now:%Y-%m-%d %H:%M} 갱신 · 임대 {len(rental)}건 · 분양 {len(sale)}건 · 새 공고 {n_new}건 ·
+ 제외 {len(dropped)}건({e(", ".join(f"{k} {v}" for k, v in counts.most_common()))}) ·
  #가점제·#추첨제는 공급 유형으로 추정한 선정 방식 · 숫자는 정렬용 관련도</p>
 {err_html}
 <div class="filters">{src_btns}
@@ -135,6 +162,8 @@ def render(rental, sale, dropped, errors, today):
 <p class="note">분양은 당첨·계약 시 분양권이 주택 소유로 잡혀 임대 자격과 예비자 지위를 잃을 수 있고,
  계약 안 해도 당첨 기록·통장 소진이 남는다. 그래서 순위에 섞지 않는다.</p>
 {''.join(sale_cards) or '<p>분양 공고가 없습니다.</p>'}</details>
+<details><summary>제목으로 제외한 글 {drop_items.count("<li>")}건 (잘못 빠진 공고가 있는지 확인용)</summary>
+<ul class="note">{drop_items}</ul></details>
 </main>
 <script>
 function apply(){{
@@ -151,12 +180,13 @@ document.querySelectorAll('input').forEach(i=>i.addEventListener('change',apply)
 
 
 def main():
-    today = datetime.now(timezone(timedelta(hours=9))).date().isoformat()  # GitHub Actions는 UTC라 KST로 고정
+    now = datetime.now(KST)
+    today = now.date().isoformat()
     notices, errors = collect()
     mark_new(notices, today)
     rental, sale, dropped = rank(notices, today)
-    render(rental, sale, dropped, errors, today)
-    print("제외:", dict(dropped))
+    render(rental, sale, dropped, errors, now)
+    print("제외:", dict(Counter(why for why, _ in dropped)))
     print(f"→ {OUT_FILE} (임대 {len(rental)}건, 분양 {len(sale)}건)")
     if not notices:
         raise SystemExit("모든 출처에서 수집 실패")
